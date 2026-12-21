@@ -1,19 +1,23 @@
 import argparse
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
 from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
+BASE_DIR = Path(__file__).resolve().parent
+
 SUBMISSION_TARGET_COLUMN = "Datisfaction"
-TARGET = "satisfaction"
+TARGET = "Satisfaction"
 RANDOM_STATE = 42
 
-CLASS_ORDER = {"eco": 0, "eco plus": 1, "business": 2}    
+CLASS_ORDER = {"eco": 0, "eco plus": 1, "business": 2}
 
 
 def load_csv(path):
@@ -42,25 +46,36 @@ def preprocess(df):
 
     if "Gender" in X and not pd.api.types.is_numeric_dtype(X["Gender"]):
         X["Gender"] = X["Gender"].astype(str).str.strip().str.lower().map(
-            {"male": 1, "man": 1, "m": 1, "female": 0, "woman": 0, "f": 0})
+            {"male": 1, "man": 1, "m": 1, "female": 0, "woman": 0, "f": 0}
+        )
 
     if "Class" in X:
         X["Class"] = X["Class"].astype(str).str.strip().str.lower().map(CLASS_ORDER)
 
     if "Arrival Delay in Minutes" in X and "Departure Delay in Minutes" in X:
         X["Arrival Delay in Minutes"] = X["Arrival Delay in Minutes"].fillna(
-            X["Departure Delay in Minutes"])
+            X["Departure Delay in Minutes"]
+        )
         X["Delay Diff"] = X["Arrival Delay in Minutes"] - X["Departure Delay in Minutes"]
         X["Total Delay"] = X["Arrival Delay in Minutes"] + X["Departure Delay in Minutes"]
 
-    service_cols = [c for c in X.columns if pd.api.types.is_numeric_dtype(X[c]) and c not in (
-        "Gender", "Age", "Class", "Flight Distance", "Departure Delay in Minutes",
-        "Arrival Delay in Minutes", "Delay Diff", "Total Delay")]
+    service_cols = [
+        c for c in X.columns
+        if pd.api.types.is_numeric_dtype(X[c]) and c not in (
+            "Gender", "Age", "Class", "Flight Distance", "Departure Delay in Minutes",
+            "Arrival Delay in Minutes", "Delay Diff", "Total Delay"
+        )
+    ]
     if service_cols:
         X["Mean Service Score"] = X[service_cols].mean(axis=1)
 
     cat_cols = [c for c in X.columns if not pd.api.types.is_numeric_dtype(X[c])]
     X = pd.get_dummies(X, columns=cat_cols, dtype=int)
+
+    # Заполняем оставшиеся NaN в числовых колонках медианой
+    num_cols = X.select_dtypes(include=[np.number]).columns
+    X[num_cols] = X[num_cols].fillna(X[num_cols].median()).fillna(0)
+
     return X
 
 
@@ -79,15 +94,28 @@ def main(train_path, test_path, out_path):
     both = preprocess(pd.concat([X_train, X_test], keys=["train", "test"]))
     X_train = both.loc["train"].reset_index(drop=True)
     X_test = both.loc["test"].reset_index(drop=True)
+
+    # Дополнительная страховка от NaN (медиана по train)
+    medians = X_train.median(numeric_only=True)
+    X_train = X_train.fillna(medians).fillna(0)
+    X_test = X_test.fillna(medians).fillna(0)
+
     print(f"train: {X_train.shape}, test: {X_test.shape}, доля класса 1: {y.mean():.3f}")
+    print(f"NaN в X_train: {X_train.isna().sum().sum()}, NaN в X_test: {X_test.isna().sum().sum()}")
 
     models = {
         "LogisticRegression": make_pipeline(
-            StandardScaler(), LogisticRegression(max_iter=1000)),
-        "RandomForest": RandomForestClassifier(
-            n_estimators=300, n_jobs=-1, random_state=RANDOM_STATE),
+            SimpleImputer(strategy="median"),
+            StandardScaler(),
+            LogisticRegression(max_iter=1000)
+        ),
+        "RandomForest": make_pipeline(
+            SimpleImputer(strategy="median"),
+            RandomForestClassifier(n_estimators=300, n_jobs=-1, random_state=RANDOM_STATE)
+        ),
         "HistGradientBoosting": HistGradientBoostingClassifier(
-            learning_rate=0.1, max_iter=300, random_state=RANDOM_STATE),
+            learning_rate=0.1, max_iter=300, random_state=RANDOM_STATE
+        ),
     }
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
     scores = {}
@@ -101,7 +129,8 @@ def main(train_path, test_path, out_path):
     print(f"\nЛучшая модель: {best_name}")
 
     X_tr, X_val, y_tr, y_val = train_test_split(
-        X_train, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE)
+        X_train, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE
+    )
     best_model.fit(X_tr, y_tr)
     print(f"F1-micro на отложенной выборке: "
           f"{f1_score(y_val, best_model.predict(X_val), average='micro'):.4f}")
@@ -117,8 +146,8 @@ def main(train_path, test_path, out_path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train", default="train.csv")
-    parser.add_argument("--test", default="test.csv")
-    parser.add_argument("--out", default="submission.csv")
+    parser.add_argument("--train", default=str(BASE_DIR / "train.csv"))
+    parser.add_argument("--test", default=str(BASE_DIR / "test.csv"))
+    parser.add_argument("--out", default=str(BASE_DIR / "submission.csv"))
     args = parser.parse_args()
     main(args.train, args.test, args.out)
